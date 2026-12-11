@@ -1,0 +1,6 @@
+# MATA watchlist — one ticker or Solana mint address per line.
+# Run: python3 agent.py --watchlist watchlist.txt
+SOL
+JUP
+BONK
+DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263
