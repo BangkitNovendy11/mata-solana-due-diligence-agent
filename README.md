@@ -25,9 +25,9 @@ $ python3 agent.py BONK
 [plan] -> Bonk (CoinGecko: yes, mint: DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263)
 [execute] fetching live CoinGecko market data ...
 [execute] fetching Solana on-chain facts + DEX liquidity ...
-[iterate] score 90/100 -> PASS (4 flags)
+[iterate] score 95/100 -> PASS (5 flags)
 [done] memo -> memos/memo-bonk.md
-BONK: PASS 90/100 -> memos/memo-bonk.md
+BONK: PASS 95/100 -> memos/memo-bonk.md
 ```
 
 The memo answers the questions that actually lose people money:
@@ -36,9 +36,12 @@ The memo answers the questions that actually lose people money:
 - **Can balances be frozen?** — freeze authority (Solana RPC).
 - **Who owns it?** — top-10 holder concentration (Solana RPC; marked
   unavailable when the public RPC rate-limits the call — never faked).
-- **Is there real liquidity?** — top Solana DEX pair on DexScreener.
+- **Is there real liquidity?** — total DEX reserve across *all* pools
+  (CoinGecko onchain, Analyst/Pro), top pair on DexScreener, and exchange
+  listings/depth from CoinGecko tickers.
 - **Is the price real?** — live price, market cap, FDV, volume, 24h/7d/30d
-  moves, drawdown from ATH, 7-day volatility (CoinGecko API).
+  moves, drawdown from ATH, 7-day volatility, 30-day peak-to-trough
+  drawdown (CoinGecko API).
 - **How does it compare?** — same-category peers by market cap (CoinGecko API).
 
 Verdict: **PASS** (≥80), **CAUTION** (50–79) or **AVOID** (<50), with every
@@ -72,13 +75,20 @@ CoinGecko data is the core of the product — the memo cannot exist without it:
 | `GET /coins/{id}` | Price, market cap, FDV, volume, price changes, ATH, supply, rank, categories, links |
 | `GET /coins/solana/contract/{address}` | Resolving a Solana mint address to a coin |
 | `GET /coins/{id}/market_chart?days=7` | 7-day volatility (std dev of hourly log returns) |
-| `GET /coins/categories/list` + `GET /coins/markets?category=…` | Same-category comparables |
-| `GET /coins/{id}/tickers` | (available in the client for exchange context) |
+| `GET /coins/{id}/market_chart?days=30` | 30-day peak-to-trough max drawdown |
+| `GET /coins/categories/list` + `GET /coins/markets?category=…` | Same-category comparables (narrowest category first) |
+| `GET /coins/{id}/tickers` | Exchange listings count + deepest centralised market |
+| `GET /onchain/networks/solana/tokens/{mint}` *(Analyst/Pro)* | Total DEX reserve across all pools, onchain FDV, DEX volume |
+| `GET /onchain/networks/solana/tokens/{mint}/pools` *(Analyst/Pro)* | Top DEX pools by reserve |
 
-Calls are spaced ≥2s apart with exponential backoff on HTTP 429, so the free
-public tier stays inside its limits. An optional `COINGECKO_API_KEY`
-(Demo or Pro key) raises the limits — see `.env.example`. **Never commit a
-real key.**
+Calls are spaced with exponential backoff on HTTP 429 (≥2s on the free
+public tier, 0.6s with an Analyst/Pro key at 500 req/min). An optional
+`COINGECKO_API_KEY` raises the limits — see `.env.example`. Key routing is
+automatic and matters: a Pro/Analyst key (`CG-…`) is rejected by the public
+host (error 10010), so MATA sends it to `pro-api.coingecko.com` with the
+`x-cg-pro-api-key` header, which also unlocks the onchain endpoints above;
+Demo keys and keyless runs stay on `api.coingecko.com` and fall back to
+DexScreener for DEX liquidity. **Never commit a real key.**
 
 Data attribution: every figure in a memo links to its CoinGecko coin page, per
 the [CoinGecko attribution guide](https://brand.coingecko.com).
@@ -120,13 +130,13 @@ MATA runs a plan → execute → iterate loop with no human in the middle:
 
 ## Example memos
 
-Generated live on 11 Dec 2026 (in `memos/`):
+Generated live on 12 Dec 2026 with the complimentary Analyst key (in `memos/`):
 
 | Token | Verdict | Score | Why |
 |---|---|---|---|
 | SOL | 🟢 PASS | 100/100 | No flags |
 | JUP | 🟢 PASS | 97/100 | Minor flags only |
-| BONK | 🟢 PASS | 90/100 | Thin top DEX pair, −96.8% from ATH |
+| BONK | 🟢 PASS | 95/100 | −96.7% from ATH; $1.30M total DEX reserve, 70+ exchange listings |
 
 ## Demo video
 
@@ -154,7 +164,8 @@ docs/                     screenshots
 ## Tests
 
 ```bash
-python3 tests/test_smoke.py   # runs MATA on BONK against the live APIs
+python3 tests/test_smoke.py          # runs MATA on BONK against the live APIs
+python3 tests/test_client_routing.py # offline: Pro/Demo key host routing
 ```
 
 ## License
