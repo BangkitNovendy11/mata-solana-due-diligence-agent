@@ -17,6 +17,23 @@ def _fmt_usd(n, digits=2):
     return f"${n:.{digits}f}"
 
 
+def _fmt_price(n):
+    """Price with meaningful precision: $0.00000191, not $0.000002."""
+    if n is None:
+        return "n/a"
+    if n == 0:
+        return "$0"
+    if abs(n) >= 1:
+        return f"${n:,.2f}"
+    if abs(n) >= 0.01:
+        return f"${n:.4f}"
+    # Sub-cent: 3 significant figures, plain decimal (never 1.91e-06).
+    import math
+
+    decimals = max(0, -math.floor(math.log10(abs(n))) + 2)
+    return f"${n:.{decimals}f}"
+
+
 def _fmt_num(n):
     if n is None:
         return "n/a"
@@ -76,7 +93,7 @@ def build_memo(report):
     lines.append("| Metric | Value | Source |")
     lines.append("|---|---|---|")
     cg_link = f"[CoinGecko](https://www.coingecko.com/en/coins/{cg_id})" if cg_id else "CoinGecko (unlisted)"
-    lines.append(f"| Price | {_fmt_usd(price, 6) if price and price < 0.01 else _fmt_usd(price)} | {cg_link} |")
+    lines.append(f"| Price | {_fmt_price(price)} | {cg_link} |")
     lines.append(f"| Market cap | {_fmt_usd(mcap)} | {cg_link} |")
     lines.append(f"| Fully diluted valuation | {_fmt_usd(fdv)} | {cg_link} |")
     lines.append(f"| 24h volume | {_fmt_usd(vol24)} | {cg_link} |")
@@ -100,6 +117,32 @@ def build_memo(report):
         lines.append(f"| Top 10 holders | unavailable this run (Solana RPC rate-limited) — check Solscan | [Solscan](https://solscan.io/token/{mint}) |")
     if report.get("volatility_7d_pct") is not None:
         lines.append(f"| 7-day volatility | {report['volatility_7d_pct']:.1f}%/day | {cg_link} |")
+    if report.get("max_drawdown_30d_pct") is not None:
+        lines.append(f"| 30-day max drawdown (peak-to-trough) | -{report['max_drawdown_30d_pct']:.1f}% | {cg_link} |")
+    oc = report.get("coingecko_onchain") or {}
+    if oc.get("total_reserve_usd") is not None:
+        lines.append(
+            f"| Total DEX reserve, all pools (CoinGecko onchain) | "
+            f"{_fmt_usd(oc['total_reserve_usd'])} across {oc.get('pools_count') or 'multiple'} pools"
+            + (f"; top pool {oc['top_pool']} {_fmt_usd(oc.get('top_pool_reserve_usd'))}" if oc.get("top_pool") else "")
+            + f" | {cg_link} |"
+        )
+    tick = report.get("tickers_summary") or {}
+    if tick.get("exchange_count"):
+        lines.append(
+            f"| Exchange listings | {tick['exchange_count']}{'+' if tick.get('capped') else ''} exchanges"
+            + (f"; deepest {tick['top_exchange']} {_fmt_usd(tick.get('top_exchange_volume_usd'))} 24h" if tick.get("top_exchange") else "")
+            + f" | {cg_link} |"
+        )
+    sentiment = cg.get("sentiment_votes_up_percentage")
+    watchers = cg.get("watchlist_portfolio_users")
+    if sentiment is not None or watchers:
+        bits = []
+        if sentiment is not None:
+            bits.append(f"{sentiment:.0f}% bullish votes")
+        if watchers:
+            bits.append(f"{watchers:,} watchlist users")
+        lines.append(f"| Community signal | {', '.join(bits)} | {cg_link} |")
     lines.append("")
 
     # --- Flags ---
@@ -142,8 +185,10 @@ def build_memo(report):
     lines.append(
         "MATA is an autonomous due-diligence agent. Given a ticker or mint address it "
         "plans its own data gathering: it resolves the token on CoinGecko (or falls back "
-        "to DexScreener + Solana RPC when unlisted), pulls live market data, 7-day price "
-        "history and same-category peers from the CoinGecko API, reads the mint account "
+        "to DexScreener + Solana RPC when unlisted), pulls live market data, 7/30-day price "
+        "history, exchange listings and same-category peers from the CoinGecko API, reads "
+        "total DEX reserve across all pools from CoinGecko's onchain endpoints when an "
+        "Analyst/Pro key is configured, reads the mint account "
         "and holder distribution directly from Solana RPC, cross-checks liquidity on "
         "DexScreener, then scores the token against a fixed rule set and writes this memo. "
         "No figure is invented — anything it could not fetch is marked n/a."
@@ -156,7 +201,10 @@ def build_memo(report):
     if mint:
         lines.append(f"- Solscan token page: https://solscan.io/token/{mint}")
         lines.append(f"- DexScreener: https://dexscreener.com/solana/{mint}")
-    lines.append("- Market data: CoinGecko API (public tier). On-chain data: Solana mainnet RPC.")
+    tier = report.get("coingecko_tier") or "public"
+    lines.append(
+        f"- Market data: CoinGecko API ({tier} tier). On-chain data: Solana mainnet RPC."
+    )
     lines.append("")
     lines.append(
         "_Disclaimer: this memo is automated research, not financial advice. "

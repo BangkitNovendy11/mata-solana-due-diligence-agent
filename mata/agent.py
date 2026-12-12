@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from . import dexscreener
 from .coingecko import CoinGeckoClient, CoinGeckoError
 from .memo import build_memo
-from .scoring import score_token, volatility_from_chart
+from .scoring import max_drawdown_from_chart, score_token, volatility_from_chart
 from .solana import SolanaClient
 
 BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
@@ -98,24 +98,64 @@ class MataAgent:
                 chart = None
             if chart:
                 ev["volatility_7d_pct"] = volatility_from_chart(chart.get("prices"))
-            # Comparables: map category NAME -> id via /coins/categories/list,
-            # prefer Solana-native categories, then meme.
+            # 30-day history for peak-to-trough drawdown: catches tokens
+            # that already crashed this month even if the last 7d look calm.
+            try:
+                chart30 = self.cg.market_chart(coin["id"], days=30)
+            except CoinGeckoError:
+                chart30 = None
+            if chart30:
+                ev["max_drawdown_30d_pct"] = max_drawdown_from_chart(
+                    chart30.get("prices")
+                )
+            # Exchange depth: how many exchanges list it, deepest market.
+            try:
+                tick = self.cg.tickers(coin["id"]) or {}
+                rows = tick.get("tickers") or []
+                if rows:
+                    def _vol(r):
+                        return (r.get("converted_volume") or {}).get("usd") or 0
+
+                    top = max(rows, key=_vol)
+                    ev["tickers_summary"] = {
+                        "exchange_count": len(
+                            {(r.get("market") or {}).get("identifier") for r in rows}
+                        ),
+                        "capped": len(rows) >= 100,
+                        "top_exchange": (top.get("market") or {}).get("name"),
+                        "top_exchange_volume_usd": _vol(top),
+                    }
+            except CoinGeckoError:
+                pass
+            # Comparables: map category NAME -> id via /coins/categories/list.
+            # Prefer the NARROWEST category the coin belongs to (a meme
+            # coin's peers are other meme coins, not USDT/SOL), and drop
+            # stablecoins/wrapped majors that pollute ecosystem categories.
             if categories:
                 try:
                     cat_list = self.cg.categories_list()
                     name_to_id = {c["name"]: c["category_id"] for c in cat_list}
-                    pref = ["Solana Ecosystem", "Solana Meme", "Meme",
-                            "Decentralized Exchange (DEX)", "DeFi"]
+                    pref = ["Solana Meme", "Meme", "Dog-Themed",
+                            "Decentralized Exchange (DEX)", "DeFi",
+                            "Solana Ecosystem"]
                     ordered = [c for c in pref if c in categories] + [
                         c for c in categories if c not in pref
                     ]
+                    not_peers = {
+                        "tether", "usd-coin", "usds", "dai", "wrapped-bitcoin",
+                        "wrapped-ether", "solana", "bitcoin", "ethereum",
+                    }
                     for cat_name in ordered:
                         cat_id = name_to_id.get(cat_name)
                         if not cat_id:
                             continue
-                        peers = self.cg.category_markets(cat_id, per_page=6) or []
-                        peers = [p for p in peers if p.get("id") != coin["id"]]
-                        if peers:
+                        peers = self.cg.category_markets(cat_id, per_page=10) or []
+                        peers = [
+                            p for p in peers
+                            if p.get("id") != coin["id"]
+                            and p.get("id") not in not_peers
+                        ]
+                        if len(peers) >= 3:
                             ev["category"] = cat_name
                             ev["comparables"] = peers[:5]
                             break
@@ -138,6 +178,39 @@ class MataAgent:
                 ev["dex_top_pair"] = pairs[0] if pairs else None
             except Exception:
                 ev["dex_top_pair"] = None
+            # CoinGecko onchain (Analyst/Pro): total DEX reserve across
+            # ALL pools — the honest liquidity number. None on free tier.
+            try:
+                oc = self.cg.onchain_token(mint)
+                attrs = ((oc or {}).get("data") or {}).get("attributes") or {}
+                if attrs:
+                    def _f(v):
+                        try:
+                            return float(v)
+                        except (TypeError, ValueError):
+                            return None
+
+                    pools = self.cg.onchain_pools(mint) or {}
+                    pool_rows = pools.get("data") or []
+                    ev["coingecko_onchain"] = {
+                        "total_reserve_usd": _f(attrs.get("total_reserve_in_usd")),
+                        "fdv_usd": _f(attrs.get("fdv_usd")),
+                        "dex_volume_24h_usd": _f(
+                            (attrs.get("volume_usd") or {}).get("h24")
+                        ),
+                        "pools_count": len(pool_rows) or None,
+                        "top_pool": (
+                            (pool_rows[0].get("attributes") or {}).get("name")
+                            if pool_rows else None
+                        ),
+                        "top_pool_reserve_usd": _f(
+                            (pool_rows[0].get("attributes") or {}).get(
+                                "reserve_in_usd"
+                            )
+                        ) if pool_rows else None,
+                    }
+            except CoinGeckoError:
+                ev["coingecko_onchain"] = None
         return ev
 
     # --- iteration: score + memo ---
@@ -169,6 +242,10 @@ class MataAgent:
             "dex_top_pair": ev.get("dex_top_pair"),
             "holders_top10_pct": ev.get("holders_top10_pct"),
             "volatility_7d_pct": ev.get("volatility_7d_pct"),
+            "max_drawdown_30d_pct": ev.get("max_drawdown_30d_pct"),
+            "tickers_summary": ev.get("tickers_summary"),
+            "coingecko_onchain": ev.get("coingecko_onchain"),
+            "coingecko_tier": "analyst/pro" if self.cg.is_pro else "public",
             "comparables": ev.get("comparables"),
             "category": ev.get("category"),
             "score": score,
